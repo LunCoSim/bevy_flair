@@ -234,6 +234,14 @@ fn interpolate_val(a: &Val, b: &Val, t: f32) -> Val {
             *a = a.lerp(*b, t);
         }
         (Val::Auto, Val::Auto) => {}
+        (Val::Calc(a), Val::Calc(b)) if a == b => {}
+        // A calculated length switches at the end of the transition: every in-between value
+        // would intern another expression.
+        (a @ Val::Calc(_), b) | (a, b @ Val::Calc(_)) => {
+            if t >= 1.0 {
+                *a = *b;
+            }
+        }
         // Interpolate between Zero and some value
         (a, b) if *a == Val::ZERO => {
             // Now a has the correct Val variant with zero value

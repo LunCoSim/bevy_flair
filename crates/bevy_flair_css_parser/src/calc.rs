@@ -1,4 +1,4 @@
-mod ast;
+pub(crate) mod ast;
 mod parse;
 mod simplify;
 

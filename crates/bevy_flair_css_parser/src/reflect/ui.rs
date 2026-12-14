@@ -1,4 +1,5 @@
 use crate::calc::CalcValue;
+use crate::calc::ast::{CalcProductExpr, CalcSumExpr, ProductOp, SumOp};
 use crate::error::CssError;
 use crate::error_codes::ui as error_codes;
 use crate::reflect::enums::parse_enum_value;
@@ -8,7 +9,10 @@ use crate::{Angle, MathFunction, ParserExt, ReflectParseCss, parse_angle, parse_
 use bevy_flair_core::{PropertyValue, ReflectValue};
 use bevy_math::{Rect, Rot2, Vec2};
 use bevy_reflect::CreateTypeData;
-use bevy_ui::{BoxShadow, CornerRadius, OverflowClipMargin, ShadowStyle, Val, Val2, ZIndex};
+use bevy_ui::{
+    BoxShadow, CalcExpression, CalcLength, CornerRadius, OverflowClipMargin, ShadowStyle, Val,
+    Val2, ZIndex,
+};
 use cssparser::Parser;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -82,11 +86,10 @@ pub fn parse_val(parser: &mut Parser) -> Result<Val, CssError> {
             "Dimension '{dim}' is not recognized for Val. Valid dimensions are 'px' | 'vw' | 'vh' | 'vmin' | 'vmax' | 'em' | 'rem'"
         )]
         InvalidDimension { dim: SmolStr },
-        #[error(
-            "Expression '{math_function}' is not valid as Val because it probably mixes different dimensions"
-        )]
-        MatchFunctionNotSupported {
+        #[error("Expression '{math_function}' is not valid as Val: {reason}")]
+        MathFunctionNotSupported {
             math_function: std::sync::Arc<MathFunction>,
+            reason: &'static str,
         },
     }
 
@@ -118,9 +121,88 @@ pub fn parse_val(parser: &mut Parser) -> Result<Val, CssError> {
             CalcValue::Dimension { dim, .. } => {
                 Err(ValCalcError::InvalidDimension { dim: dim.clone() })
             }
-            CalcValue::MathFunction(math_fn) => Err(ValCalcError::MatchFunctionNotSupported {
-                math_function: math_fn.clone(),
-            }),
+            CalcValue::MathFunction(math_fn) => mixed_length(math_fn)
+                .and_then(|expression| {
+                    CalcLength::new(expression).map_err(|_| "it has no length term")
+                })
+                .map(Val::Calc)
+                .map_err(|reason| ValCalcError::MathFunctionNotSupported {
+                    math_function: math_fn.clone(),
+                    reason,
+                }),
+        }
+    }
+
+    /// A math function that still mixes units after simplification, as a length Bevy resolves
+    /// during layout.
+    fn mixed_length(math_fn: &MathFunction) -> Result<CalcExpression, &'static str> {
+        let list = |values: &[CalcSumExpr]| values.iter().map(sum).collect::<Result<Vec<_>, _>>();
+        match math_fn {
+            MathFunction::Value(expr)
+            | MathFunction::Calc(expr)
+            | MathFunction::Parenthesis(expr) => sum(expr),
+            MathFunction::Min { values } => Ok(CalcExpression::Min(list(values)?)),
+            MathFunction::Max { values } => Ok(CalcExpression::Max(list(values)?)),
+            MathFunction::Clamp { min, value, max } => Ok(CalcExpression::Clamp(Box::new([
+                sum(min)?,
+                sum(value)?,
+                sum(max)?,
+            ]))),
+            MathFunction::Round { .. }
+            | MathFunction::Sqrt(_)
+            | MathFunction::Pow(..)
+            | MathFunction::Log(..)
+            | MathFunction::Exp(_) => {
+                Err("round(), sqrt(), pow(), log() and exp() need lengths of one unit")
+            }
+        }
+    }
+
+    fn sum(expr: &CalcSumExpr) -> Result<CalcExpression, &'static str> {
+        let mut terms = expr
+            .0
+            .iter()
+            .map(|op| match op {
+                SumOp::Add(term) => product(term),
+                SumOp::Sub(term) => {
+                    product(term).map(|term| CalcExpression::Scaled(Box::new(term), -1.0))
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(if terms.len() == 1 {
+            terms.remove(0)
+        } else {
+            CalcExpression::Sum(terms)
+        })
+    }
+
+    /// One length multiplied and divided by numbers.
+    fn product(expr: &CalcProductExpr) -> Result<CalcExpression, &'static str> {
+        let mut factor = 1.0;
+        let mut length = None;
+        for op in expr.0.iter() {
+            match op {
+                ProductOp::Mul(CalcValue::Number(number)) => factor *= number,
+                ProductOp::Div(CalcValue::Number(number)) => factor /= number,
+                ProductOp::Mul(value) if length.is_none() => length = Some(term(value)?),
+                ProductOp::Mul(_) => return Err("a length cannot be multiplied by a length"),
+                ProductOp::Div(_) => return Err("a length cannot be divided by a length"),
+            }
+        }
+        let length = length.unwrap_or(CalcExpression::Length(Val::Px(1.0)));
+        Ok(if factor == 1.0 {
+            length
+        } else {
+            CalcExpression::Scaled(Box::new(length), factor)
+        })
+    }
+
+    fn term(value: &CalcValue) -> Result<CalcExpression, &'static str> {
+        match value {
+            CalcValue::MathFunction(math_fn) => mixed_length(math_fn),
+            value => val_from_calc_value(value)
+                .map(CalcExpression::Length)
+                .map_err(|_| "a unit is not a length; valid units are px, %, vw, vh, vmin, vmax, em and rem"),
         }
     }
 
@@ -380,7 +462,8 @@ mod tests {
     use bevy_color::palettes::css;
     use bevy_math::{Rot2, Vec2};
     use bevy_ui::{
-        BoxShadow, CornerRadius, OverflowClipMargin, ShadowStyle, Val, Val2, VisualBox, ZIndex,
+        BoxShadow, CalcExpression, CalcLength, CornerRadius, OverflowClipMargin, ShadowStyle, Val,
+        Val2, VisualBox, ZIndex,
     };
 
     #[test]
@@ -432,15 +515,49 @@ mod tests {
 "
         );
 
-        assert_eq!(test_err_parse_reflect::<Val>("calc(3px + 2rem)"), "[94] Warning: Cannot convert calc expression to final type
-   ,-[ test.css:1:1 ]
-   |
- 1 | calc(3px + 2rem)
-   | |^^^^^^^^^^^^^^^\x20\x20
-   | `----------------- Expression 'calc(3px + 2rem)' is not valid as Val because it probably mixes different dimensions
----'
-"
+        let length = |val| CalcExpression::Length(val);
+        let calc = |expression| Val::Calc(CalcLength::new(expression).unwrap());
+        assert_eq!(
+            test_parse_reflect::<Val>("calc(3px + 2rem)"),
+            calc(CalcExpression::Sum(vec![
+                length(Val::Px(3.0)),
+                length(Val::Rem(2.0))
+            ]))
         );
+        assert_eq!(
+            test_parse_reflect::<Val>("calc(100% - 20px)"),
+            calc(CalcExpression::Sum(vec![
+                length(Val::Percent(100.0)),
+                CalcExpression::Scaled(Box::new(length(Val::Px(20.0))), -1.0),
+            ]))
+        );
+        assert_eq!(
+            test_parse_reflect::<Val>("min(100%, 300px)"),
+            calc(CalcExpression::Min(vec![
+                length(Val::Percent(100.0)),
+                length(Val::Px(300.0))
+            ]))
+        );
+        assert_eq!(
+            test_parse_reflect::<Val>("clamp(10rem, 50% / 2, 40vw)"),
+            calc(CalcExpression::Clamp(Box::new([
+                length(Val::Rem(10.0)),
+                length(Val::Percent(25.0)),
+                length(Val::Vw(40.0)),
+            ])))
+        );
+        // Units that agree still simplify to one plain length.
+        assert_eq!(
+            test_parse_reflect::<Val>("calc(25% + 25%)"),
+            Val::Percent(50.0)
+        );
+        assert!(
+            test_err_parse_reflect::<Val>("round(nearest, 50% + 3px, 10px)")
+                .contains("round(), sqrt(), pow(), log() and exp() need lengths of one unit")
+        );
+        assert!(test_err_parse_reflect::<Val>("calc(2ch + 50%)").contains(
+            "a unit is not a length; valid units are px, %, vw, vh, vmin, vmax, em and rem"
+        ));
     }
 
     #[test]

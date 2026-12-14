@@ -67,6 +67,43 @@ impl ToCss for bevy_ui::Val {
             Self::Rem(value) => {
                 write!(dest, "{}rem", round_float(value))
             }
+            Self::Calc(length) => {
+                dest.write_str("calc(")?;
+                length.expression().to_css(dest)?;
+                dest.write_char(')')
+            }
+        }
+    }
+}
+
+impl ToCss for bevy_ui::CalcExpression {
+    fn to_css<W: Write>(&self, dest: &mut W) -> fmt::Result {
+        fn list<W: Write>(
+            dest: &mut W,
+            function: &str,
+            separator: &str,
+            terms: &[bevy_ui::CalcExpression],
+        ) -> fmt::Result {
+            dest.write_str(function)?;
+            dest.write_char('(')?;
+            for (i, term) in terms.iter().enumerate() {
+                if i > 0 {
+                    dest.write_str(separator)?;
+                }
+                term.to_css(dest)?;
+            }
+            dest.write_char(')')
+        }
+        match self {
+            Self::Length(val) => val.to_css(dest),
+            Self::Sum(terms) => list(dest, "", " + ", terms),
+            Self::Scaled(term, factor) => {
+                write!(dest, "{} * ", round_float(*factor))?;
+                term.to_css(dest)
+            }
+            Self::Min(terms) => list(dest, "min", ", ", terms),
+            Self::Max(terms) => list(dest, "max", ", ", terms),
+            Self::Clamp(terms) => list(dest, "clamp", ", ", &terms[..]),
         }
     }
 }
@@ -111,5 +148,20 @@ mod tests {
         assert_eq!(Val::Vh(20.0).to_css_string(), "20vh");
         assert_eq!(Val::VMin(15.0).to_css_string(), "15vmin");
         assert_eq!(Val::VMax(90.33).to_css_string(), "90.3vmax");
+        let calc = bevy_ui::CalcLength::new(bevy_ui::CalcExpression::Min(vec![
+            bevy_ui::CalcExpression::Length(Val::Percent(100.0)),
+            bevy_ui::CalcExpression::Sum(vec![
+                bevy_ui::CalcExpression::Length(Val::Px(300.0)),
+                bevy_ui::CalcExpression::Scaled(
+                    Box::new(bevy_ui::CalcExpression::Length(Val::Rem(1.0))),
+                    -1.0,
+                ),
+            ]),
+        ]))
+        .unwrap();
+        assert_eq!(
+            Val::Calc(calc).to_css_string(),
+            "calc(min(100%, (300px + -1 * 1rem)))"
+        );
     }
 }
