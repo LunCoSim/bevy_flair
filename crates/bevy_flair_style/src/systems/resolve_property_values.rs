@@ -85,6 +85,16 @@ pub(crate) fn resolve_property_values(
     global_change_detection: Res<GlobalChangeDetection>,
     mut to_mark_compute_values_parallel: Local<bevy_utils::Parallel<Vec<Entity>>>,
 ) {
+    // Handing the query to the task pool costs more than this scan, and most
+    // frames have nothing to resolve.
+    if !queries
+        .p1()
+        .iter()
+        .any(StyleMarkers::needs_resolve_property_values)
+    {
+        return;
+    }
+
     let property_values_changed_this_frame =
         &global_change_detection.property_values_changed_this_frame;
 

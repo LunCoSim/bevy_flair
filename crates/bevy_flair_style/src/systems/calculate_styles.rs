@@ -130,12 +130,22 @@ pub(crate) fn calculate_styles_and_set_vars(
             &mut StyleVars,
         )>,
         Query<&mut StyleMarkers>,
+        Query<(&EffectiveStyleSheet, &StyleMarkers)>,
     )>,
     element_ref_system_param: css_selector::ElementRefSystemParam,
     styled_children: StyledChildren,
     media_features_param: MediaFeaturesParam,
     mut to_mark_parallel: Local<bevy_utils::Parallel<ToMark>>,
 ) {
+    // Handing the query to the task pool costs more than this scan, and most
+    // frames have nothing to calculate. An entity without a style sheet stays
+    // marked until it gets one.
+    if !param_set.p2().iter().any(|(sheet, marker)| {
+        marker.needs_calculate_style() && matches!(sheet, EffectiveStyleSheet::Handle(_))
+    }) {
+        return;
+    }
+
     let mut styled_entities_query = param_set.p0();
 
     styled_entities_query.par_iter_mut().for_each_init(
